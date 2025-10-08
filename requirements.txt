@@ -1,3 +1,9 @@
 openai
 gradio
 python-dotenv
+langchain
+langchain-openai
+langchain-chroma
+python-dotenv
+glob2
+langchain-community

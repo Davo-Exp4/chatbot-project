@@ -1,166 +1,67 @@
 import os
-import sys
 from dotenv import load_dotenv
-from openai import OpenAI
+import rag_utils
 import gradio as gr
-import json
 
-# --- 1. Configuración del Entorno ---
-
-def setup_environment():
+def setup():
     """
-    Carga las variables de entorno desde el archivo .env y las verifica.
-    Termina el script si la clave de OpenAI no esta configurada
+    Realiza la configuración inicial: carga de claves y creación del vector store si no existe.
     """
-    # Carga las variables desde el archivo .env. `override=True` permite
-    # que si la variable ya existe en el entorno, sea sobreescrita por la del archivo.
-    load_dotenv(override=True)
+    load_dotenv()
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("La clave OPENAI_API_KEY no fue encontrada en el archivo .env")
 
-    openai_api_key = os.getenv('OPENAI_API_KEY')
-
-    if openai_api_key:
-        print(f"OpenAI API Key cargada correctamente (comienza con: {openai_api_key[:8]})")
-        return openai_api_key
-
+    db_name = "vector_db"
+    
+    # Si la base de datos no existe, la creamos por única vez.
+    if not os.path.exists(db_name):
+        print("La base de datos de vectores no existe. Creándola ahora...")
+        documents = rag_utils.load_documents("knowledge-base")
+        chunks = rag_utils.split_documents(documents)
+        rag_utils.create_vector_store(chunks, db_name)
     else:
-        print("Error: La variable de entorno OPENAI_API_KEY no fue encontrada.")
-        print("Asegúrate de tener un archivo .env con tu clave o de haberla exportado en tu terminal.")
-        sys.exit(1) # Termina la ejecución del script si la clave no existe.
+        print("La base de datos de vectores ya existe. Cargando...")
 
-# --- Lógica Principal del Chatbot ---
+# --- LÓGICA PRINCIPAL DE LA APLICACIÓN ---
 
-# Definimos el modelo y el mensaje del sistema como constantes globales.
-# Es una buena práctica mantener las configuraciones que no cambian en un solo lugar.
-MODEL = 'gpt-4o-mini'
-
-
-# --- 2. Definición de la Lógica y Herramientas ---
-# Base de datos simulada de precios de vuelos
-TICKET_PRICES = {"london": 799, "paris": 899, "tokyo": 1400, "berlin": 499}
-
-def get_ticket_price(destination_city: str) -> int | None:
+def main():
     """
-    Obtiene el precio de un ticket de avión para una ciudad de destino.
-
-    Args:
-        destination_city (str): La ciudad de destino.
-
-    Returns:
-        int | None: El precio del ticket o None si la ciudad no se encuentra.
+    Función principal que configura la cadena de RAG y lanza la interfaz de Gradio.
     """
-    print(f"🛠️ Llamando a la herramienta get_ticket_price para: {destination_city}")
+    # 1. Realizar la configuración inicial
+    setup()
+    
+    # 2. Definir constantes y crear la cadena conversacional
+    model_name = "gpt-4o-mini"
+    db_name = "vector_db"
+    conversation_chain = rag_utils.create_conversational_chain(db_name, model_name)
+    
+    print("\n--- ¡Lanzando la Interfaz de Chat de Insurellm! ---")
 
-    city = destination_city.lower()
-    return TICKET_PRICES.get(city)
+    # 3. Definir la función que Gradio llamará para cada mensaje del usuario
+    def chat(message, history):
+        """
+        Función de respuesta para la interfaz de Gradio.
+        
+        Nota importante: El parámetro 'history' es gestionado por Gradio para la UI,
+        pero nuestra lógica de memoria real está encapsulada dentro de 'conversation_chain'.
+        No necesitamos pasarle el historial manualmente.
+        """
+        # Invocamos la cadena con la pregunta del usuario.
+        # La cadena gestiona automáticamente el historial de conversación.
+        result = conversation_chain.invoke({"question": message})
+        return result["answer"]
 
-# Descripción de la herramienta para el modelo de OpenAI
-tools = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_ticket_price",
-            "description": "Obtiene el precio de un billete de avión de ida y vuelta a una ciudad de destino. Úsalo siempre que el usuario pregunte por el coste o precio de un vuelo a una ciudad específica.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "destination_city": {
-                        "type": "string",
-                        "description": "La ciudad a la que el cliente quiere viajar, ej. 'Londres', 'Tokio'.",
-                    },
-                },
-                "required": ["destination_city"],
-            },
-        },
-    }
-]
-
-def handle_tool_call(client, messages,tool_call):
-    """
-    Ejecuta una llamada a función y devuelve la respuesta formateada.
-    """
-    function_name = tool_call.function.name
-
-    if function_name == "get_ticket_price":
-        # Extraer los argumentos que el modelo decidió usar
-        args = json.loads(tool_call.function.arguments)
-        city = args.get("destination_city")
-
-        # Llamar a nuestra función Python real
-        price = get_ticket_price(city)
-        # Formatear la respuesta de la herramienta para enviarla de vuelta al modelo
-        tool_response = {
-            "tool_call_id": tool_call.id,
-            "role": "tool",
-            "name": function_name,
-            "content": str(price) if price is not None else "City not found",
-        }
-        return tool_response
-    return None
-
-
-def chat(message: str, history: list):
-    """
-    Gestiona la conversación, orquestando las llamadas a herramientas cuando sea necesario.
-    """
-    # Configuraciones iniciales
-    MODEL = "gpt-4o-mini"
-    SYSTEM_MESSAGE = "You are a helpful assistant for an Airline called FlightAI. " \
-    "Always be accurate. If you don't know the answer, say so."
-
-    # Construir el historial de mensajes
-    messages = [{"role": "system", "content": SYSTEM_MESSAGE}]
-    for user_msg, assistant_msg in history:
-        messages.append({"role": "user", "content": user_msg})
-        # Importante: si la respuesta del asistente fue una llamada a herramienta, hay que reconstruirla correctamente
-        if isinstance(assistant_msg, str):
-             messages.append({"role": "assistant", "content": assistant_msg})
-
-    messages.append({"role": "user", "content": message})
-
-    # --- 1. Primera llamada a la API ---
-    print("➡️ Realizando primera llamada a la API...")
-    response = client.chat.completions.create(
-        model=MODEL, 
-        messages=messages, 
-        tools=tools,
-        tool_choice="auto"
+    # 4. Crear y lanzar la interfaz de Gradio
+    chat_interface = gr.ChatInterface(
+        fn=chat,
+        title="🤖 Asistente de Conocimiento de Insurellm",
+        description="Haz preguntas sobre los documentos internos de la empresa. El asistente recordará el contexto de tu conversación.",
+        theme="soft"
     )
-    response_message = response.choices[0].message
+    chat_interface.launch(inbrowser=True)
 
-    # --- 2. Decidir si se necesita una herramienta ---
-    if response_message.tool_calls:
-        print("✅ LLM ha solicitado una llamada a herramienta.")
-        # Añadir la petición de herramienta del LLM al historial
-        messages.append(response_message)
-
-        # Ejecutar la herramienta
-        tool_response = handle_tool_call(client, messages, response_message.tool_calls[0])
-
-        # Añadir la respuesta de la herramienta al historial
-        messages.append(tool_response)
-
-        # --- 3. Segunda llamada a la API con el resultado de la herramienta ---
-        print("➡️ Realizando segunda llamada a la API con el resultado de la herramienta...")
-        final_response = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            
-        )
-        return final_response.choices[0].message.content
-
-    # Si no hay llamada a herramienta, devolver la respuesta directamente
-    print("✅ LLM ha respondido directamente.")
-    return response_message.content
-
-# --- Punto de Entrada del Script ---
+# Punto de entrada del script
 if __name__ == "__main__":
-    print("Iniciando Asistente de Aerolínea FlightAI...")
-    api_key = setup_environment()
-    client = OpenAI(api_key=api_key)
-
-    print("🚀 Lanzando la interfaz de Gradio...")
-    gr.ChatInterface(
-        fn=chat, 
-        title="FlightAI Assistant ✈️",
-        description="Pregúntame por los precios de los vuelos a Londres, París, Tokio o Berlín."
-    ).launch()
+    main()
